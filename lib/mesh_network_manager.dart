@@ -1,11 +1,11 @@
-import 'dart:typed_data';
-
-import 'package:direct_and_nearby_poc/connection_status.dart';
-import 'package:flutter/material.dart';
-import 'package:location/location.dart';
-import 'package:nearby_connections/nearby_connections.dart';
 import 'dart:async';
 
+import 'package:direct_and_nearby_poc/connection_status.dart';
+import 'package:direct_and_nearby_poc/discovered_device.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:location/location.dart';
+import 'package:nearby_connections/nearby_connections.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 class MeshNetworkManager {
@@ -13,7 +13,8 @@ class MeshNetworkManager {
   final String _serviceId =
       "com.yourapp.mesh"; // Change this to your unique service ID
 
-  // Store connected devices
+  // Store discovered and connected devices
+  final Map<String, DiscoveredDevice> _discoveredDevices = {};
   final Map<String, ConnectionInfo> _connectedDevices = {};
 
   // Device info
@@ -21,16 +22,22 @@ class MeshNetworkManager {
   String _deviceName = '';
 
   // Stream controllers for updates
-  final _devicesController =
+  final _discoveredDevicesController =
+      StreamController<Map<String, DiscoveredDevice>>.broadcast();
+  final _connectedDevicesController =
       StreamController<Map<String, ConnectionInfo>>.broadcast();
   final _connectionStatusController =
       StreamController<ConnectionStatus>.broadcast();
 
   // Getters
-  Stream<Map<String, ConnectionInfo>> get devicesStream =>
-      _devicesController.stream;
+  Stream<Map<String, DiscoveredDevice>> get discoveredDevicesStream =>
+      _discoveredDevicesController.stream;
+  Stream<Map<String, ConnectionInfo>> get connectedDevicesStream =>
+      _connectedDevicesController.stream;
   Stream<ConnectionStatus> get connectionStatusStream =>
       _connectionStatusController.stream;
+  Map<String, DiscoveredDevice> get discoveredDevices =>
+      Map.unmodifiable(_discoveredDevices);
   Map<String, ConnectionInfo> get connectedDevices =>
       Map.unmodifiable(_connectedDevices);
   String get deviceId => _deviceId;
@@ -48,7 +55,6 @@ class MeshNetworkManager {
   }
 
   Future<void> _requestPermissions() async {
-    // Request necessary permissions for Nearby Connections
     if (await Permission.location.isGranted) {
       await Permission.location.request();
     }
@@ -112,7 +118,6 @@ class MeshNetworkManager {
     if (_isDiscovering) return;
 
     try {
-      await _nearby.stopDiscovery();
       bool success = await _nearby.startDiscovery(
         _deviceName,
         Strategy.P2P_CLUSTER,
@@ -144,19 +149,39 @@ class MeshNetworkManager {
       return;
     }
 
-    // Auto-request connection
-    _requestConnection(endpointId, endpointName);
+    // Add to discovered devices list
+    _discoveredDevices[endpointId] = DiscoveredDevice(
+      endpointId: endpointId,
+      endpointName: endpointName,
+      discoveredAt: DateTime.now(),
+    );
+
+    _discoveredDevicesController.add(_discoveredDevices);
   }
 
   void _onEndpointLost(String? endpointId) {
     debugPrint('Lost endpoint: $endpointId');
+    if (endpointId != null) {
+      _discoveredDevices.remove(endpointId);
+      _discoveredDevicesController.add(_discoveredDevices);
+    }
   }
 
-  Future<void> _requestConnection(
-    String endpointId,
-    String endpointName,
-  ) async {
+  // Manual connection method - called when user taps on a device
+  Future<void> connectToDevice(String endpointId) async {
+    DiscoveredDevice? device = _discoveredDevices[endpointId];
+    if (device == null) {
+      debugPrint('Device not found in discovered list');
+      return;
+    }
+
+    if (_connectedDevices.containsKey(endpointId)) {
+      debugPrint('Already connected to ${device.endpointName}');
+      return;
+    }
+
     try {
+      debugPrint('Requesting connection to ${device.endpointName}');
       await _nearby.requestConnection(
         _deviceName,
         endpointId,
@@ -165,7 +190,7 @@ class MeshNetworkManager {
         onDisconnected: _onDisconnected,
       );
     } catch (e) {
-      debugPrint('Error requesting connection to $endpointName: $e');
+      debugPrint('Error requesting connection to ${device.endpointName}: $e');
     }
   }
 
@@ -187,14 +212,22 @@ class MeshNetworkManager {
     if (status == Status.CONNECTED) {
       debugPrint('Connected to $endpointId');
 
-      // Get connection info
+      // Get device name from discovered devices or connection info
+      String deviceName =
+          _discoveredDevices[endpointId]?.endpointName ?? endpointId;
+
+      // Add to connected devices
       _connectedDevices[endpointId] = ConnectionInfo(
         endpointId,
-        _getDeviceNameFromId(endpointId),
+        deviceName,
         true,
       );
 
-      _devicesController.add(_connectedDevices);
+      // Remove from discovered devices since it's now connected
+      _discoveredDevices.remove(endpointId);
+
+      _discoveredDevicesController.add(_discoveredDevices);
+      _connectedDevicesController.add(_connectedDevices);
       _connectionStatusController.add(ConnectionStatus.connected);
 
       // Send initial handshake with device info
@@ -212,7 +245,7 @@ class MeshNetworkManager {
   void _onDisconnected(String endpointId) {
     debugPrint('Disconnected from $endpointId');
     _connectedDevices.remove(endpointId);
-    _devicesController.add(_connectedDevices);
+    _connectedDevicesController.add(_connectedDevices);
     _connectionStatusController.add(ConnectionStatus.disconnected);
   }
 
@@ -290,9 +323,14 @@ class MeshNetworkManager {
     }
   }
 
-  String _getDeviceNameFromId(String endpointId) {
-    // Try to get device name from connection info
-    return _connectedDevices[endpointId]?.endpointName ?? endpointId;
+  Future<void> disconnectDevice(String endpointId) async {
+    try {
+      await _nearby.disconnectFromEndpoint(endpointId);
+      _connectedDevices.remove(endpointId);
+      _connectedDevicesController.add(_connectedDevices);
+    } catch (e) {
+      debugPrint('Error disconnecting from $endpointId: $e');
+    }
   }
 
   Future<void> stopMeshNetwork() async {
@@ -302,14 +340,17 @@ class MeshNetworkManager {
 
     _isAdvertising = false;
     _isDiscovering = false;
+    _discoveredDevices.clear();
     _connectedDevices.clear();
 
-    _devicesController.add(_connectedDevices);
+    _discoveredDevicesController.add(_discoveredDevices);
+    _connectedDevicesController.add(_connectedDevices);
     _connectionStatusController.add(ConnectionStatus.stopped);
   }
 
   void dispose() {
-    _devicesController.close();
+    _discoveredDevicesController.close();
+    _connectedDevicesController.close();
     _connectionStatusController.close();
   }
 }
